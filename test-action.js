@@ -37,8 +37,8 @@ function startMock(handler) {
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, "http://localhost");
     seen.push({ method: req.method, path: url.pathname, query: url.search });
-    const [status, body] = handler(req, url, seen) || [404, { error: "no route" }];
-    res.writeHead(status, { "Content-Type": "application/json" });
+    const [status, body, headers] = handler(req, url, seen) || [404, { error: "no route" }];
+    res.writeHead(status, { "Content-Type": "application/json", ...(headers || {}) });
     res.end(JSON.stringify(body));
   });
   return new Promise((resolve) => {
@@ -390,6 +390,45 @@ async function main() {
   });
 
   /* ---------------------------------------------------------------- errors */
+
+  await test("wait: a short 429 (busy key) pauses and keeps waiting", async () => {
+    /* Several jobs in a matrix waiting on one key get "too many concurrent
+     * waits". That means try again in a moment, not fail the step. */
+    let waits = 0;
+    const m = await startMock((req, url) => {
+      if (url.pathname.endsWith("/messages")) return [200, { messages: [] }];
+      if (url.pathname.endsWith("/wait")) {
+        waits++;
+        if (waits === 1) return [429, { error: "Too many concurrent wait requests." }, { "Retry-After": "1" }];
+        return [200, { message: MSG }];
+      }
+      if (url.pathname.endsWith("/otp")) return [200, { otp: "1" }];
+      if (url.pathname.endsWith("/links")) return [200, { action_url: "" }];
+    });
+    const r = await runAction(
+      { "api-key": "k", operation: "wait", address: "a@b.site", timeout: "10" },
+      m.base
+    );
+    m.server.close();
+    assert.equal(r.code, 0, r.stdout + r.stderr);
+    assert.equal(r.outputs.found, "true");
+    assert.equal(waits, 2);
+    assert.match(r.stdout, /busy \(429\)/);
+  });
+
+  await test("wait: a long 429 (a real limit) still fails with the explanation", async () => {
+    const m = await startMock((req, url) => {
+      if (url.pathname.endsWith("/messages")) return [200, { messages: [] }];
+      if (url.pathname.endsWith("/wait")) return [429, { error: "Limit reached." }, { "Retry-After": "3600" }];
+    });
+    const r = await runAction(
+      { "api-key": "k", operation: "wait", address: "a@b.site", timeout: "10" },
+      m.base
+    );
+    m.server.close();
+    assert.equal(r.code, 1);
+    assert.match(r.stdout, /rate limited or out of quota/);
+  });
 
   await test("a 401 explains the key was rejected", async () => {
     const m = await startMock(() => [401, { error: "Invalid or inactive API key." }]);

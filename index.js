@@ -90,7 +90,22 @@ async function api(method, path, body) {
   } catch {
     /* not json; the status and raw text below are what matter */
   }
-  return { status: res.status, json, text };
+  return { status: res.status, json, text, retryAfter: res.headers.get("retry-after") };
+}
+
+/** Seconds to pause when a request inside a wait got a short 429, else null.
+ *  Several jobs waiting on one key at once (a test matrix, say) get "too many
+ *  concurrent waits"; that means try again in a moment, not fail the step. A
+ *  Retry-After over 30s is a real limit, such as the free daily cap. */
+function busyPause(res) {
+  if (res.status !== 429) return null;
+  const n = /^\d+$/.test((res.retryAfter || "").trim()) ? Number(res.retryAfter) : 5;
+  return n <= 30 ? n : null;
+}
+
+async function pauseUntil(seconds, deadline) {
+  log(`The API is busy (429); waiting ${seconds}s and trying again`);
+  await sleep(Math.min(seconds * 1000, Math.max(0, deadline - Date.now())));
 }
 
 /** Explains the status rather than printing a bare number, because an Action
@@ -180,6 +195,8 @@ async function waitForMail() {
 
     while (Date.now() < deadline && !message) {
       const res = await api("GET", `/inboxes/${enc}/messages${query}`);
+      const pause = busyPause(res);
+      if (pause !== null) { await pauseUntil(pause, deadline); continue; }
       if (res.status !== 200) fail(describe(res, "Could not list messages"));
       const list = (res.json && res.json.messages) || [];
       if (list.length) message = list[0];
@@ -201,9 +218,14 @@ async function waitForMail() {
      * filtered branch above never had this problem because it polls the
      * listing. 21 mocked tests missed it, because the mock returned a message
      * from /wait whenever asked and so assumed exactly what needed proving. */
-    const existing = await api("GET", `/inboxes/${enc}/messages?limit=1`);
-    if (existing.status !== 200) fail(describe(existing, "Could not list messages"));
-    const already = (existing.json && existing.json.messages) || [];
+    let existing = await api("GET", `/inboxes/${enc}/messages?limit=1`);
+    const firstPause = busyPause(existing);
+    if (firstPause !== null) {
+      await pauseUntil(firstPause, deadline);
+      existing = await api("GET", `/inboxes/${enc}/messages?limit=1`);
+    }
+    if (existing.status !== 200 && busyPause(existing) === null) fail(describe(existing, "Could not list messages"));
+    const already = (existing.status === 200 && existing.json && existing.json.messages) || [];
     if (already.length) {
       message = already[0];
       log("A message was already waiting in the inbox");
@@ -215,6 +237,8 @@ async function waitForMail() {
       const remaining = Math.ceil((deadline - Date.now()) / 1000);
       const slice = Math.max(1, Math.min(50, remaining));
       const res = await api("GET", `/inboxes/${enc}/wait?timeout=${slice}`);
+      const pause = busyPause(res);
+      if (pause !== null) { await pauseUntil(pause, deadline); continue; }
       if (res.status !== 200) fail(describe(res, "Could not wait for a message"));
       if (res.json && res.json.timed_out === true) continue;
       message =
